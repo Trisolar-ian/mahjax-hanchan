@@ -22,6 +22,7 @@ class PolicyConfig:
     embedding_dim: int = 128
     num_layers: int = 2
     dtype: str = "float32"
+    context_feature_path_order: tuple[str, ...] = ()
 
     @property
     def resolved_action_dim(self) -> int:
@@ -45,6 +46,24 @@ def _path_to_sort_key(path) -> str:
     return ".".join(parts)
 
 
+def _is_context_obs_path(path) -> bool:
+    if not path:
+        return False
+    first = path[0]
+    name = getattr(first, "name", None)
+    idx = getattr(first, "idx", None)
+    key_value = getattr(first, "key", None)
+    if name is not None:
+        value = str(name)
+    elif idx is not None:
+        value = str(idx)
+    elif key_value is not None:
+        value = str(key_value)
+    else:
+        value = str(first)
+    return value.startswith("ctx_")
+
+
 def flatten_obs_for_mlp(obs):
     leaves = jax.tree_util.tree_flatten_with_path(obs)[0]
     arrays = [(path, jnp.asarray(leaf)) for path, leaf in leaves]
@@ -55,7 +74,7 @@ def flatten_obs_for_mlp(obs):
             break
     features = []
     paths = []
-    for path, arr in sorted(arrays, key=lambda item: _path_to_sort_key(item[0])):
+    for path, arr in sorted(arrays, key=lambda item: (_is_context_obs_path(item[0]), _path_to_sort_key(item[0]))):
         if arr.dtype == jnp.bool_:
             arr = arr.astype(jnp.float32)
         else:

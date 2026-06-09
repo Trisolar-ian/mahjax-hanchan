@@ -16,7 +16,7 @@ from mahjax_native.action_spec import decode_action, get_action_dim
 from mahjax_native.arena import compute_ranks
 from mahjax_native.model import MortalJaxPolicy20M, PolicyConfig
 from mahjax_native.obs import build_observer, tree_shape_dtype_summary
-from mahjax_native.rollout import count_terminal, make_env, tree_where
+from mahjax_native.rollout import count_terminal, make_env, next_round_style_report, normalize_next_round_style, tree_where
 from mahjax_native.train_bc import load_checkpoint
 
 
@@ -25,6 +25,7 @@ class HalfAuditConfig:
     env_id: str = "red_mahjong"
     round_mode: str = "half"
     observe_type: str = "dict"
+    next_round_style: str = "auto"
     policy: Literal["random", "random_init", "checkpoint"] = "random"
     model_path: str | None = None
     mode: Literal["sample", "argmax"] = "sample"
@@ -115,6 +116,7 @@ def _load_audit_policy(config: HalfAuditConfig, env, obs, rng):
 
 
 def make_half_audit_chunk(env, config: HalfAuditConfig, model=None):
+    from mahjax_native.half_context_obs import inject_runtime_context_obs
     from mahjax_native.model import apply_policy
 
     observer = build_observer(env)
@@ -147,6 +149,12 @@ def make_half_audit_chunk(env, config: HalfAuditConfig, model=None):
             state, rng = carry
             rng, policy_rng, step_rng, reset_rng = jax.random.split(rng, 4)
             obs = observe_fn(state)
+            if model is not None:
+                obs = inject_runtime_context_obs(
+                    obs,
+                    state,
+                    model.config.context_feature_path_order,
+                )
             legal = state.legal_action_mask.astype(jnp.bool_)
             actor = state.current_player.astype(jnp.int32)
             action = _action(state, legal, obs, policy_rng, params)
@@ -361,7 +369,12 @@ def _family_summary(counts: dict[str, int]) -> dict[str, dict[str, int | float |
 
 
 def run_half_terminal_audit(config: HalfAuditConfig) -> dict[str, Any]:
-    env = make_env(config.env_id, config.round_mode, config.observe_type)
+    env = make_env(
+        config.env_id,
+        config.round_mode,
+        config.observe_type,
+        next_round_style=normalize_next_round_style(config.next_round_style),
+    )
     rng = jax.random.PRNGKey(config.seed)
     rng, init_rng, model_rng, chunk_rng = jax.random.split(rng, 4)
     state = jax.jit(jax.vmap(env.init))(jax.random.split(init_rng, config.batch_size))
@@ -501,6 +514,7 @@ def run_half_terminal_audit(config: HalfAuditConfig) -> dict[str, Any]:
         "env_id": config.env_id,
         "round_mode": config.round_mode,
         "observe_type": config.observe_type,
+        **next_round_style_report(config.next_round_style),
         "policy": config.policy,
         "model_path": config.model_path,
         "mode": config.mode,

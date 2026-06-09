@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -15,8 +17,10 @@ from mahjax_native.dataset import (
     invalid_active_state,
     read_jsonl,
 )
+from mahjax_native.half_context_obs import CONTEXT_OBS_VERSION, materialize_half_context_obs_dataset
 from mahjax_native.obs import build_observer
 from mahjax_native.rollout import make_env
+from mahjax_native.rollout import next_round_style_report, normalize_next_round_style
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -118,7 +122,15 @@ def collect_bridge_run_dataset(
     val_ratio: float = 0.05,
     split_key: str = "game_id",
     seed: int | None = None,
+    include_context_obs: bool = False,
+    context_obs_version: str = CONTEXT_OBS_VERSION,
+    workers: int = 1,
 ) -> dict[str, Any]:
+    if int(workers) != 1:
+        raise NotImplementedError(
+            "collect_bridge_run_dataset internal workers are not implemented; "
+            "run multiple conversion processes with BLAS/JAX thread limits and merge manifests instead"
+        )
     run_path = Path(run_dir)
     labels_file = Path(labels_path) if labels_path else run_path / "mortal_action_labels.jsonl"
     labels = read_jsonl(labels_file)
@@ -126,13 +138,15 @@ def collect_bridge_run_dataset(
     config_json = _read_json(run_path / "config.json")
     round_mode = round_mode or str(summary.get("round_mode") or config_json.get("round_mode") or "single")
     next_round_style = str(
-        summary.get("next_round_style")
+        summary.get("next_round_style_requested")
+        or config_json.get("next_round_style_requested")
+        or summary.get("next_round_style")
         or config_json.get("next_round_style")
-        or ("dummy_share" if summary.get("mode") == "mahjax_mortal20m_batched" else "")
+        or ("dummy_share" if summary.get("mode") == "mahjax_mortal20m_batched" else "auto")
     )
     base_seed = int(seed if seed is not None else config_json.get("seed", summary.get("seed", 0)) or 0)
 
-    env = make_env(env_id, round_mode, "dict", next_round_style=next_round_style or None)
+    env = make_env(env_id, round_mode, "dict", next_round_style=normalize_next_round_style(next_round_style))
     observe = build_observer(env)
     step_fn = jax.jit(env.step)
     writer = ShardWriter(out_dir, env_id=env_id, source="bridge_run", shard_size=shard_size)
@@ -289,7 +303,8 @@ def collect_bridge_run_dataset(
     manifest = writer.finish(
         extra_manifest={
             "round_mode": round_mode,
-            "next_round_style": next_round_style or "auto",
+            "next_round_style": next_round_style_report(next_round_style)["next_round_style_resolved"],
+            **next_round_style_report(next_round_style),
             "bridge_run_id": str(run_path),
             "source_label_path": str(labels_file),
             "num_games": len(game_ids),
@@ -315,6 +330,10 @@ def collect_bridge_run_dataset(
             "train_val_hanchan_overlap_count": len(hanchan_overlap),
             "train_val_kyoku_overlap_count": 0 if not hanchan_overlap else None,
             "bridge_reject_count": len(rejects),
+            "conversion_workers": int(workers),
+            "collection_workers": None,
+            "collection_num_envs": summary.get("num_envs"),
+            "collection_num_batches": summary.get("num_batches"),
         }
     )
     if rejects:
@@ -323,4 +342,19 @@ def collect_bridge_run_dataset(
             "".join(json.dumps(row, separators=(",", ":")) + "\n" for row in rejects),
             encoding="utf-8",
         )
+    if include_context_obs:
+        out_path = Path(out_dir)
+        with tempfile.TemporaryDirectory(prefix=f"{out_path.name}_context_", dir=str(out_path.parent)) as tmp:
+            tmp_path = Path(tmp)
+            context_manifest = materialize_half_context_obs_dataset(
+                out_path / "manifest.json",
+                tmp_path,
+                context_obs_version=context_obs_version,
+                seed=base_seed,
+            )
+            for extra in out_path.glob("*.jsonl"):
+                shutil.copy2(extra, tmp_path / extra.name)
+            shutil.rmtree(out_path)
+            shutil.move(str(tmp_path), str(out_path))
+            manifest = context_manifest
     return manifest

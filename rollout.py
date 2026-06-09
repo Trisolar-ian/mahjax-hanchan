@@ -7,6 +7,7 @@ import jax
 import jax.numpy as jnp
 
 from mahjax_native._local import ensure_local_mahjax_on_path
+from mahjax_native.action_filters import ActionFilterName, action_filter_allowed_mask, apply_action_filter_to_legal_mask
 from mahjax_native.obs import build_observer
 
 ensure_local_mahjax_on_path()
@@ -19,8 +20,10 @@ class RolloutConfig:
     observe_type: str
     batch_size: int
     rollout_len: int
+    next_round_style: str = "auto"
     temperature: float = 1.0
     mode: Literal["sample", "argmax"] = "sample"
+    action_filter: ActionFilterName = "none"
 
 
 @dataclass(frozen=True)
@@ -40,9 +43,31 @@ def make_env(
     import mahjax
 
     kwargs = {"round_mode": round_mode, "observe_type": observe_type}
-    if next_round_style:
-        kwargs["next_round_style"] = next_round_style
+    style = normalize_next_round_style(next_round_style)
+    if style:
+        kwargs["next_round_style"] = style
     return mahjax.make(env_id, **kwargs)
+
+
+def normalize_next_round_style(next_round_style: str | None) -> str | None:
+    if next_round_style is None:
+        return None
+    value = str(next_round_style).strip()
+    if value in {"", "auto"}:
+        return None
+    return value
+
+
+def resolve_next_round_style(next_round_style: str | None) -> str:
+    return normalize_next_round_style(next_round_style) or "mahjax_default"
+
+
+def next_round_style_report(next_round_style: str | None) -> dict[str, str]:
+    requested = "auto" if next_round_style is None or str(next_round_style).strip() == "" else str(next_round_style)
+    return {
+        "next_round_style_requested": requested,
+        "next_round_style_resolved": resolve_next_round_style(next_round_style),
+    }
 
 
 def split_batch_keys(rng, batch_size: int):
@@ -87,6 +112,7 @@ def make_step_with_autoreset_and_terminal(env):
 
 
 def make_policy_rollout_chunk(env, model, config: RolloutConfig):
+    from mahjax_native.half_context_obs import inject_runtime_context_obs
     from mahjax_native.model import apply_policy
 
     from mahjax_native.action_spec import decode_action, get_action_dim
@@ -125,6 +151,7 @@ def make_policy_rollout_chunk(env, model, config: RolloutConfig):
     kan_mask = jnp.asarray(kan_mask, dtype=jnp.bool_)
     open_kan_mask = jnp.asarray(open_kan_mask, dtype=jnp.bool_)
     self_kan_mask = jnp.asarray(self_kan_mask, dtype=jnp.bool_)
+    filter_allowed = action_filter_allowed_mask(config.env_id, config.action_filter)
 
     def chunk(params, state, rng):
         def body(carry, _):
@@ -132,8 +159,13 @@ def make_policy_rollout_chunk(env, model, config: RolloutConfig):
             rng, policy_rng, step_rng, reset_rng = jax.random.split(rng, 4)
             step_keys = jax.random.split(step_rng, batch_size)
             reset_keys = jax.random.split(reset_rng, batch_size)
-            obs = observe_fn(state)
+            obs = inject_runtime_context_obs(
+                observe_fn(state),
+                state,
+                model.config.context_feature_path_order,
+            )
             legal = state.legal_action_mask.astype(jnp.bool_)
+            effective_legal, action_filter_changed = apply_action_filter_to_legal_mask(legal, filter_allowed)
             legal_count = legal.sum(axis=-1)
             all_false = legal_count == 0
             legal_has_call = jnp.any(legal & call_mask[None, :], axis=-1)
@@ -149,7 +181,7 @@ def make_policy_rollout_chunk(env, model, config: RolloutConfig):
                 model,
                 params,
                 obs,
-                legal,
+                effective_legal,
                 policy_rng,
                 mode=config.mode,
                 temperature=config.temperature,
@@ -169,6 +201,7 @@ def make_policy_rollout_chunk(env, model, config: RolloutConfig):
                 "terminal": terminal,
                 "illegal": illegal,
                 "all_false_mask": all_false,
+                "action_filter_changed": action_filter_changed,
                 "action": action,
                 "legal_reaction": legal_reaction,
                 "legal_has_call": legal_has_call,
@@ -195,6 +228,7 @@ def make_policy_rollout_chunk(env, model, config: RolloutConfig):
             "terminal_count": jnp.sum(metrics["terminal"]).astype(jnp.int32),
             "illegal_count": jnp.sum(metrics["illegal"]).astype(jnp.int32),
             "all_false_mask_count": jnp.sum(metrics["all_false_mask"]).astype(jnp.int32),
+            "action_filter_changed_count": jnp.sum(metrics["action_filter_changed"]).astype(jnp.int32),
             "action_counts": jnp.bincount(action_flat, length=action_dim).astype(jnp.int32),
             "reaction_count": jnp.sum(metrics["legal_reaction"]).astype(jnp.int32),
             "call_legal_count": jnp.sum(metrics["legal_has_call"]).astype(jnp.int32),
@@ -248,6 +282,7 @@ def _history_tail(action_history, step_count, width: int = 13):
 def make_policy_all_false_capture_chunk(env, model, config: RolloutConfig):
     """Compile a policy rollout chunk that captures the first all-false mask row."""
 
+    from mahjax_native.half_context_obs import inject_runtime_context_obs
     from mahjax_native.model import apply_policy
 
     observer = build_observer(env)
@@ -336,7 +371,11 @@ def make_policy_all_false_capture_chunk(env, model, config: RolloutConfig):
             rng, policy_rng, step_rng, reset_rng = jax.random.split(rng, 4)
             step_keys = jax.random.split(step_rng, batch_size)
             reset_keys = jax.random.split(reset_rng, batch_size)
-            obs = observe_fn(state)
+            obs = inject_runtime_context_obs(
+                observe_fn(state),
+                state,
+                model.config.context_feature_path_order,
+            )
             legal = state.legal_action_mask.astype(jnp.bool_)
             player_legal = _current_player_legal_mask(state).astype(jnp.bool_)
             legal_count = legal.sum(axis=-1).astype(jnp.int32)

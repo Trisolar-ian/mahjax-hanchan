@@ -13,6 +13,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from mahjax_native.action_spec import decode_action, get_action_dim
+from mahjax_native.rollout import next_round_style_report
 
 ACTION_SPEC_VERSION = "mahjax_native_action_spec_v1"
 
@@ -367,6 +368,7 @@ class ShardWriter:
             "round_mode": "unknown",
             "observe_type": "dict",
             "next_round_style": "auto",
+            **next_round_style_report("auto"),
             "action_dim": get_action_dim(self.env_id),
             "num_rows": self.num_rows,
             "num_shards": len(self.shards),

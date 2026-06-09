@@ -1,20 +1,33 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
+from mahjax_native.actor_aware_returns import (
+    RewardConfig,
+    build_actor_aware_td0_returns,
+    build_actor_aware_truncated_gae,
+    build_full_terminal_actor_aware_gae,
+)
+
 
 @dataclass(frozen=True)
 class ReturnConfig:
     type: str = "per_actor_reward_to_go"
     gamma: float = 1.0
+    gae_lambda: float = 0.95
+    same_seat_segment_len: int = 16
+    bootstrap_tail: str = "next_same_seat_value"
     reward_normalizer: float = 10000.0
     mask_incomplete_episode_suffix: bool = True
     carry_over_trajectory_buffer: bool = False
+    max_collection_chunks: int = 3
+    target_usable_row_fraction: float = 0.75
+    reward: RewardConfig = field(default_factory=RewardConfig)
 
 
 @dataclass(frozen=True)
@@ -22,6 +35,7 @@ class PPOConfig:
     update_temperature: float = 0.5
     epochs: int = 1
     minibatch_size: int = 8192
+    max_minibatches_per_update: int = 0
     learning_rate: float = 1e-5
     clip_range: float = 0.1
     value_coef: float = 0.5
@@ -34,6 +48,7 @@ class PPOConfig:
 class BCKLConfig:
     enabled: bool = True
     coef: float = 0.001
+    direction: str = "policy_to_anchor"
     legal_masked: bool = True
     temperature: float = 0.5
 
@@ -178,7 +193,14 @@ def reward_sanity_report(trajectory: dict[str, Any], returns_payload: dict[str, 
     reward_sum = np.sum(reward_vec, axis=-1)
     actor_seat = _to_numpy(trajectory["actor_seat"]).astype(np.int64)
     report: dict[str, Any] = {
-        "reward_vec_unit": "points",
+        "reward_vec_unit": returns_payload.get("reward_unit", "points"),
+        "reward_type": returns_payload.get("reward_type", "per_actor_reward_to_go"),
+        "reward_source": returns_payload.get("reward_source", "step_reward_vec"),
+        "normalizer": returns_payload.get("normalizer"),
+        "step_reward_vec_used_in_return": returns_payload.get("step_reward_vec_used_in_return", True),
+        "terminal_extra_reward_enabled": returns_payload.get("terminal_extra_reward_enabled", False),
+        "score_delta_double_count_check": returns_payload.get("score_delta_double_count_check", "not_applicable"),
+        "policy_version_mismatch_count": int(returns_payload.get("policy_version_mismatch_count", 0)),
         "reward_sum_note": (
             "MahJax riichi sticks/kyotaku and carried deposits can make intermediate "
             "reward_vec sums non-zero; terminal score deltas remain captured before autoreset."
@@ -303,15 +325,20 @@ def legal_masked_entropy_from_logits(logits, legal_mask, temperature: float):
     return -jnp.sum(jnp.where(legal_mask, probs * logp, 0.0), axis=-1)
 
 
-def legal_masked_kl_from_logits(new_logits, anchor_logits, legal_mask, temperature: float):
+def legal_masked_kl_from_logits(new_logits, anchor_logits, legal_mask, temperature: float, *, direction: str = "policy_to_anchor"):
     from mahjax_native.model import distribution_logits
 
     new_behavior = distribution_logits(new_logits, legal_mask, temperature)
     anchor_behavior = distribution_logits(anchor_logits, legal_mask, temperature)
     new_probs = jax.nn.softmax(new_behavior, axis=-1)
     new_logp = jax.nn.log_softmax(new_behavior, axis=-1)
+    anchor_probs = jax.nn.softmax(anchor_behavior, axis=-1)
     anchor_logp = jax.nn.log_softmax(anchor_behavior, axis=-1)
-    return jnp.sum(jnp.where(legal_mask, new_probs * (new_logp - anchor_logp), 0.0), axis=-1)
+    if direction == "policy_to_anchor":
+        return jnp.sum(jnp.where(legal_mask, new_probs * (new_logp - anchor_logp), 0.0), axis=-1)
+    if direction == "anchor_to_policy":
+        return jnp.sum(jnp.where(legal_mask, anchor_probs * (anchor_logp - new_logp), 0.0), axis=-1)
+    raise ValueError(f"unsupported bc_kl direction: {direction}")
 
 
 def recompute_action_logp(model, params, obs, legal_mask, action, *, temperature: float):
@@ -323,23 +350,52 @@ def recompute_action_logp(model, params, obs, legal_mask, action, *, temperature
 
 
 def old_logp_recompute_report(model, params, trajectory: dict[str, Any], *, temperature: float) -> dict[str, float]:
-    old_logp = jnp.asarray(trajectory["old_logp"]).reshape((-1,))
-    action = jnp.asarray(trajectory["action"]).reshape((-1,))
-    legal = jnp.asarray(trajectory["legal_mask"]).reshape((-1, trajectory["legal_mask"].shape[-1]))
-    obs = jax.tree_util.tree_map(lambda x: jnp.asarray(x).reshape((-1,) + x.shape[2:]), trajectory["obs"])
-    recomputed, _value, _behavior_logits = recompute_action_logp(
-        model,
-        params,
-        obs,
-        legal,
-        action,
-        temperature=temperature,
+    old_logp_by_step = jnp.asarray(trajectory["old_logp"])
+    action_by_step = jnp.asarray(trajectory["action"])
+    legal_by_step = jnp.asarray(trajectory["legal_mask"])
+    obs_by_step = jax.tree_util.tree_map(jnp.asarray, trajectory["obs"])
+
+    def recompute_step(inputs):
+        obs_t, legal_t, action_t = inputs
+        recomputed_t, _value_t, _behavior_logits_t = recompute_action_logp(
+            model,
+            params,
+            obs_t,
+            legal_t,
+            action_t,
+            temperature=temperature,
+        )
+        return recomputed_t
+
+    # Preserve the same per-rollout-step batch shape used during collection.
+    # Flattening [T, B] to one large batch changes CUDA/JAX matmul numerics
+    # enough to violate the strict H2 old-logp max-diff gate.
+    recomputed_by_step = jax.lax.map(
+        recompute_step,
+        (obs_by_step, legal_by_step, action_by_step),
     )
-    diff = jnp.abs(recomputed - old_logp)
-    return {
+    diff = jnp.abs(recomputed_by_step.reshape((-1,)) - old_logp_by_step.reshape((-1,)))
+    report = {
         "old_logp_recompute_max_abs_diff": float(jnp.max(diff)),
         "old_logp_recompute_mean_abs_diff": float(jnp.mean(diff)),
+        "old_logp_recompute_p99_abs_diff": float(jnp.percentile(diff, 99.0)),
+        "old_logp_recompute_p999_abs_diff": float(jnp.percentile(diff, 99.9)),
+        "old_logp_recompute_shape_mode": "per_rollout_step_batch",
     }
+    if "behavior_logits" in trajectory:
+        from mahjax_native.model import gather_action_logp
+
+        action = action_by_step.reshape((-1,))
+        stored_logits = jnp.asarray(trajectory["behavior_logits"]).reshape((-1, trajectory["behavior_logits"].shape[-1]))
+        stored_logp = gather_action_logp(stored_logits, action)
+        stored_diff = jnp.abs(stored_logp - old_logp_by_step.reshape((-1,)))
+        report.update(
+            {
+                "old_logp_stored_behavior_logits_max_abs_diff": float(jnp.max(stored_diff)),
+                "old_logp_stored_behavior_logits_mean_abs_diff": float(jnp.mean(stored_diff)),
+            }
+        )
+    return report
 
 
 def global_norm(tree) -> jnp.ndarray:
@@ -376,7 +432,13 @@ def make_ppo_train_step(model, anchor_params, ppo_config: PPOConfig, bc_kl_confi
         if bc_kl_config.enabled:
             anchor_logits, _anchor_value = model.apply({"params": anchor_params}, obs, train=False)
             bc_kl = jnp.mean(
-                legal_masked_kl_from_logits(logits, anchor_logits, legal, bc_kl_config.temperature)
+                legal_masked_kl_from_logits(
+                    logits,
+                    anchor_logits,
+                    legal,
+                    bc_kl_config.temperature,
+                    direction=bc_kl_config.direction,
+                )
             )
         loss = (
             policy_loss

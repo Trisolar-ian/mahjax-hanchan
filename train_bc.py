@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,12 @@ import numpy as np
 
 from mahjax_native.action_spec import decode_action
 from mahjax_native.dataset import ACTION_FAMILY_NAMES, WINDOW_TYPES, arrays_to_obs, load_manifest, load_shards
+from mahjax_native.half_context_obs import (
+    feature_order_from_arrays,
+    normalize_ctx_feature_order,
+    obs_schema_hash_from_arrays,
+    zero_context_obs_like,
+)
 from mahjax_native.model import MortalJaxPolicy20M, PolicyConfig, mask_logits
 
 try:
@@ -27,10 +34,23 @@ class TrainBCConfig:
     embedding_dim: int = 128
     dtype: str = "float32"
     learning_rate: float = 1e-3
+    optimizer: str = "sgd"
+    weight_decay: float = 0.0
+    grad_clip_norm: float = 0.0
+    warmup_steps: int = 0
+    lr_schedule: str = "constant"
     batch_size: int = 128
     epochs: int = 3
     entropy_coef: float = 0.0
+    family_loss_weight: float = 0.0
     call_binary_loss_weight: float = 0.0
+    riichi_binary_loss_weight: float = 0.0
+    kan_binary_loss_weight: float = 0.0
+    init_checkpoint: str = ""
+    init_load_mode: str = "exact"
+    kl_anchor_checkpoint: str = ""
+    kl_loss_weight: float = 0.0
+    kl_loss_final_weight: float = 0.0
     seed: int = 0
     sampler: dict[str, Any] | None = None
 
@@ -49,8 +69,16 @@ def policy_entropy(logits, legal_mask):
     return -jnp.sum(jnp.where(legal_mask, probs * logp, 0.0), axis=-1)
 
 
+def _is_jax_compatible_array(value: np.ndarray) -> bool:
+    return np.asarray(value).dtype.kind in {"b", "i", "u", "f", "c"}
+
+
 def _slice_batch(arrays: dict[str, np.ndarray], indices: np.ndarray) -> dict[str, jnp.ndarray]:
-    return {key: jnp.asarray(value[indices]) for key, value in arrays.items()}
+    return {
+        key: jnp.asarray(value[indices])
+        for key, value in arrays.items()
+        if _is_jax_compatible_array(value)
+    }
 
 
 def _split_by_game(arrays: dict[str, np.ndarray], val_ratio: float = 0.05):
@@ -75,6 +103,15 @@ def _split_from_manifest(arrays: dict[str, np.ndarray], manifest: dict[str, Any]
     if not np.any(train_mask):
         train_mask = ~val_mask
     return np.flatnonzero(train_mask), np.flatnonzero(val_mask)
+
+
+def _deterministic_metric_sample(indices: np.ndarray, *, max_rows: int, seed: int) -> np.ndarray:
+    if indices.size <= int(max_rows):
+        return indices
+    rng = np.random.default_rng(int(seed))
+    sampled = rng.choice(indices, size=int(max_rows), replace=False)
+    sampled.sort()
+    return sampled.astype(indices.dtype, copy=False)
 
 
 def _parse_id_list(value: str) -> set[int]:
@@ -116,6 +153,34 @@ def _call_action_mask(env_id: str, action_dim: int) -> np.ndarray:
 
 def _pass_action_mask(env_id: str, action_dim: int) -> np.ndarray:
     return np.asarray([_action_category(env_id, action_id) == "pass" for action_id in range(action_dim)], dtype=bool)
+
+
+def _riichi_action_mask(env_id: str, action_dim: int) -> np.ndarray:
+    return np.asarray([_action_category(env_id, action_id) == "riichi" for action_id in range(action_dim)], dtype=bool)
+
+
+def _kan_action_mask(env_id: str, action_dim: int) -> np.ndarray:
+    return np.asarray(
+        [_action_category(env_id, action_id) in {"open_kan", "self_kan"} for action_id in range(action_dim)],
+        dtype=bool,
+    )
+
+
+def _family_action_masks(env_id: str, action_dim: int) -> np.ndarray:
+    masks = []
+    for family_id in sorted(ACTION_FAMILY_NAMES):
+        family_name = ACTION_FAMILY_NAMES[family_id]
+        masks.append(
+            np.asarray(
+                [
+                    _action_category(env_id, action_id)
+                    in ({"open_kan", "self_kan"} if family_name == "kan" else {family_name})
+                    for action_id in range(action_dim)
+                ],
+                dtype=bool,
+            )
+        )
+    return np.stack(masks, axis=0)
 
 
 def _legal_has_call(env_id: str, legal_mask: np.ndarray) -> np.ndarray:
@@ -179,6 +244,68 @@ def _event_balanced_epoch_indices(
     combined = np.concatenate(sampled)
     rng.shuffle(combined)
     return combined
+
+
+def _sample_stats(indices: np.ndarray, *, natural_count: int, event_count: int, bucket_overlap_count: int = 0) -> dict[str, Any]:
+    if indices.size == 0:
+        return {
+            "natural_row_count": int(natural_count),
+            "event_row_count": int(event_count),
+            "unique_row_count": 0,
+            "duplicated_row_count": 0,
+            "duplicated_row_fraction": 0.0,
+            "bucket_overlap_count": int(bucket_overlap_count),
+            "effective_sample_size": 0.0,
+        }
+    _unique, counts = np.unique(indices, return_counts=True)
+    duplicated = int(indices.size - _unique.size)
+    ess = float((np.sum(counts) ** 2) / max(np.sum(counts.astype(np.float64) ** 2), 1.0))
+    return {
+        "natural_row_count": int(natural_count),
+        "event_row_count": int(event_count),
+        "unique_row_count": int(_unique.size),
+        "duplicated_row_count": duplicated,
+        "duplicated_row_fraction": float(duplicated / max(indices.size, 1)),
+        "bucket_overlap_count": int(bucket_overlap_count),
+        "effective_sample_size": ess,
+    }
+
+
+def _epoch_indices_and_stats(
+    arrays: dict[str, np.ndarray],
+    train_idx: np.ndarray,
+    *,
+    env_id: str,
+    rng: np.random.Generator,
+    sampler: dict[str, Any] | None,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    mode = str((sampler or {}).get("mode", "natural"))
+    if mode == "mixture":
+        natural_fraction = float((sampler or {}).get("natural_fraction", 0.6))
+        event_fraction = float((sampler or {}).get("event_fraction", 0.4))
+        natural_target = min(train_idx.size, max(0, int(round(train_idx.size * natural_fraction))))
+        natural = np.array(train_idx, copy=True)
+        rng.shuffle(natural)
+        natural = natural[:natural_target]
+        event_sampler = dict(sampler or {})
+        event_sampler["mode"] = "event_balanced"
+        event = _event_balanced_epoch_indices(arrays, train_idx, env_id=env_id, rng=rng, sampler=event_sampler)
+        event_target = max(0, int(round(train_idx.size * event_fraction)))
+        if event.size > event_target:
+            event = event[:event_target]
+        combined = np.concatenate([natural, event]) if event.size else natural
+        rng.shuffle(combined)
+        overlap = len(set(natural.tolist()) & set(event.tolist())) if event.size else 0
+        return combined, _sample_stats(
+            combined,
+            natural_count=natural.size,
+            event_count=event.size,
+            bucket_overlap_count=overlap,
+        )
+    indices = _event_balanced_epoch_indices(arrays, train_idx, env_id=env_id, rng=rng, sampler=sampler)
+    natural_count = train_idx.size if mode == "natural" else 0
+    event_count = 0 if mode == "natural" else indices.size
+    return indices, _sample_stats(indices, natural_count=natural_count, event_count=event_count)
 
 
 def _action_families(env_id: str, action_ids: np.ndarray) -> np.ndarray:
@@ -402,6 +529,10 @@ def save_checkpoint(
     (out / "action_spec_version.txt").write_text(str(dataset_manifest.get("action_spec_version", "")) + "\n")
 
 
+def _without_context_obs(obs: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in obs.items() if not str(key).startswith("ctx_")}
+
+
 def load_checkpoint(checkpoint_dir: str | Path, obs_example: Any, *, env_id: str = "red_mahjong"):
     checkpoint_dir = Path(checkpoint_dir)
     if (checkpoint_dir / "config.yaml").exists():
@@ -410,17 +541,185 @@ def load_checkpoint(checkpoint_dir: str | Path, obs_example: Any, *, env_id: str
         config_payload = yaml.safe_load((checkpoint_dir / "config.yaml").read_text(encoding="utf-8")) or {}
     else:
         config_payload = json.loads((checkpoint_dir / "config.json").read_text(encoding="utf-8"))
+    manifest_payload = _read_checkpoint_manifest(checkpoint_dir)
+    ctx_order = normalize_ctx_feature_order(
+        manifest_payload.get("ctx_feature_path_order") or config_payload.get("context_feature_path_order") or ()
+    )
     policy_config = PolicyConfig(
         env_id=str(config_payload.get("env_id", env_id)),
         hidden_dim=int(config_payload.get("hidden_dim", 128)),
         num_layers=int(config_payload.get("num_layers", 2)),
         embedding_dim=int(config_payload.get("embedding_dim", 128)),
         dtype=str(config_payload.get("dtype", "float32")),
+        context_feature_path_order=ctx_order,
     )
     model = MortalJaxPolicy20M(policy_config)
-    init_params = model.init(jax.random.PRNGKey(0), obs_example, train=False)["params"]
+    init_obs = zero_context_obs_like(obs_example, ctx_order) if ctx_order else _without_context_obs(obs_example)
+    init_params = model.init(jax.random.PRNGKey(0), init_obs, train=False)["params"]
     params = serialization.from_bytes(init_params, (checkpoint_dir / "params.msgpack").read_bytes())
     return model, params, policy_config
+
+
+def _read_checkpoint_config(checkpoint_dir: str | Path) -> dict[str, Any]:
+    checkpoint_dir = Path(checkpoint_dir)
+    if (checkpoint_dir / "config.yaml").exists():
+        import yaml
+
+        return yaml.safe_load((checkpoint_dir / "config.yaml").read_text(encoding="utf-8")) or {}
+    return json.loads((checkpoint_dir / "config.json").read_text(encoding="utf-8"))
+
+
+def _read_checkpoint_manifest(checkpoint_dir: str | Path) -> dict[str, Any]:
+    path = Path(checkpoint_dir) / "dataset_manifest.json"
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _copy_pad_input_params(new_params, old_params):
+    report: dict[str, Any] = {
+        "copied_first_layer_rows": "all hidden units",
+        "copied_first_layer_cols": "0:old_input_dim",
+        "ctx_init": "zero",
+    }
+
+    def copy_node(new_node, old_node, path: tuple[str, ...] = ()):
+        if hasattr(new_node, "keys") and not hasattr(new_node, "shape"):
+            return {
+                key: copy_node(new_node[key], old_node[key], (*path, str(key)))
+                for key in new_node
+            }
+        new_arr = jnp.asarray(new_node)
+        old_arr = jnp.asarray(old_node)
+        if path == ("Dense_0", "kernel"):
+            if old_arr.ndim != 2 or new_arr.ndim != 2 or old_arr.shape[1] != new_arr.shape[1]:
+                raise ValueError(f"pad_input first-layer hidden dim mismatch: old={old_arr.shape} new={new_arr.shape}")
+            if old_arr.shape[0] > new_arr.shape[0]:
+                raise ValueError(f"pad_input old input dim exceeds new input dim: old={old_arr.shape} new={new_arr.shape}")
+            report["old_input_dim"] = int(old_arr.shape[0])
+            report["new_input_dim"] = int(new_arr.shape[0])
+            return new_arr.at[: old_arr.shape[0], :].set(old_arr)
+        if old_arr.shape != new_arr.shape:
+            raise ValueError(f"pad_input param shape mismatch at {'.'.join(path)}: old={old_arr.shape} new={new_arr.shape}")
+        return old_arr
+
+    return copy_node(new_params, old_params), report
+
+
+def _init_from_checkpoint(
+    *,
+    config: TrainBCConfig,
+    model: MortalJaxPolicy20M,
+    init_params,
+    obs_init: dict[str, Any],
+    dataset_manifest: dict[str, Any],
+) -> tuple[Any, dict[str, Any]]:
+    if not config.init_checkpoint:
+        return init_params, {"init_load_mode": "random_init"}
+    checkpoint = Path(config.init_checkpoint)
+    if config.init_load_mode == "exact":
+        loaded = serialization.from_bytes(init_params, (checkpoint / "params.msgpack").read_bytes())
+        return loaded, {"init_load_mode": "exact", "init_checkpoint": str(checkpoint)}
+    if config.init_load_mode != "pad_input":
+        raise ValueError(f"unsupported init_load_mode: {config.init_load_mode!r}")
+    old_manifest = _read_checkpoint_manifest(checkpoint)
+    old_order = list(old_manifest.get("obs_feature_path_order") or [])
+    new_order = list(dataset_manifest.get("obs_feature_path_order") or [])
+    official_dim = int(dataset_manifest.get("official_obs_dim", 0) or 0)
+    old_dim = int(old_manifest.get("flat_input_dim", old_manifest.get("official_obs_dim", 0)) or 0)
+    official_prefix_match = bool(old_order) and bool(new_order) and old_order == new_order[: len(old_order)]
+    if not official_prefix_match:
+        raise ValueError("pad_input requires old obs_feature_path_order to match the new official obs prefix")
+    if old_dim != official_dim:
+        raise ValueError(f"pad_input requires old_input_dim == official_obs_dim, got {old_dim} vs {official_dim}")
+    checkpoint_config = _read_checkpoint_config(checkpoint)
+    old_policy_config = PolicyConfig(
+        env_id=str(checkpoint_config.get("env_id", config.env_id)),
+        hidden_dim=int(checkpoint_config.get("hidden_dim", config.hidden_dim)),
+        num_layers=int(checkpoint_config.get("num_layers", config.num_layers)),
+        embedding_dim=int(checkpoint_config.get("embedding_dim", config.embedding_dim)),
+        dtype=str(checkpoint_config.get("dtype", config.dtype)),
+    )
+    if (
+        old_policy_config.hidden_dim != model.config.hidden_dim
+        or old_policy_config.num_layers != model.config.num_layers
+        or old_policy_config.resolved_action_dim != model.config.resolved_action_dim
+    ):
+        raise ValueError("pad_input requires matching hidden layers and action dim")
+    old_model = MortalJaxPolicy20M(old_policy_config)
+    old_obs_init = _without_context_obs(obs_init)
+    old_init = old_model.init(jax.random.PRNGKey(0), old_obs_init, train=False)["params"]
+    old_params = serialization.from_bytes(old_init, (checkpoint / "params.msgpack").read_bytes())
+    params, copy_report = _copy_pad_input_params(init_params, old_params)
+    return params, {
+        "init_checkpoint": str(checkpoint),
+        "init_load_mode": "pad_input",
+        "old_obs_schema_hash": old_manifest.get("obs_schema_hash"),
+        "new_obs_schema_hash": dataset_manifest.get("obs_schema_hash"),
+        "old_feature_path_order": old_order,
+        "new_feature_path_order": new_order,
+        "official_prefix_match": official_prefix_match,
+        **copy_report,
+    }
+
+
+def _global_norm(tree) -> jnp.ndarray:
+    leaves = [jnp.asarray(leaf) for leaf in jax.tree_util.tree_leaves(tree)]
+    if not leaves:
+        return jnp.asarray(0.0, dtype=jnp.float32)
+    return jnp.sqrt(sum(jnp.sum(jnp.square(leaf.astype(jnp.float32))) for leaf in leaves))
+
+
+def _init_adamw_state(params):
+    return {
+        "t": jnp.asarray(0, dtype=jnp.int32),
+        "m": jax.tree_util.tree_map(jnp.zeros_like, params),
+        "v": jax.tree_util.tree_map(jnp.zeros_like, params),
+    }
+
+
+def _apply_optimizer(params, grads, opt_state, *, config: TrainBCConfig, learning_rate: jnp.ndarray):
+    grad_norm = _global_norm(grads)
+    if config.grad_clip_norm and float(config.grad_clip_norm) > 0:
+        clip = jnp.asarray(float(config.grad_clip_norm), dtype=jnp.float32)
+        grad_scale = jnp.minimum(1.0, clip / (grad_norm + 1.0e-8))
+        grads = jax.tree_util.tree_map(lambda g: g * grad_scale, grads)
+    else:
+        grad_scale = jnp.asarray(1.0, dtype=jnp.float32)
+    if config.optimizer == "sgd":
+        next_params = jax.tree_util.tree_map(lambda p, g: p - learning_rate * g, params, grads)
+        return next_params, opt_state, {"grad_norm": grad_norm, "grad_clip_scale": grad_scale}
+    if config.optimizer != "adamw":
+        raise ValueError(f"unsupported optimizer: {config.optimizer!r}")
+    beta1 = 0.9
+    beta2 = 0.999
+    eps = 1.0e-8
+    t = opt_state["t"] + jnp.asarray(1, dtype=jnp.int32)
+    m = jax.tree_util.tree_map(lambda m0, g: beta1 * m0 + (1.0 - beta1) * g, opt_state["m"], grads)
+    v = jax.tree_util.tree_map(lambda v0, g: beta2 * v0 + (1.0 - beta2) * jnp.square(g), opt_state["v"], grads)
+    t_f = t.astype(jnp.float32)
+    m_hat = jax.tree_util.tree_map(lambda value: value / (1.0 - beta1 ** t_f), m)
+    v_hat = jax.tree_util.tree_map(lambda value: value / (1.0 - beta2 ** t_f), v)
+    next_params = jax.tree_util.tree_map(
+        lambda p, mh, vh: p * (1.0 - learning_rate * float(config.weight_decay))
+        - learning_rate * mh / (jnp.sqrt(vh) + eps),
+        params,
+        m_hat,
+        v_hat,
+    )
+    return next_params, {"t": t, "m": m, "v": v}, {"grad_norm": grad_norm, "grad_clip_scale": grad_scale}
+
+
+def _learning_rate_at_step(config: TrainBCConfig, step: int, total_steps: int) -> float:
+    lr = float(config.learning_rate)
+    if int(config.warmup_steps) > 0 and step < int(config.warmup_steps):
+        lr *= float(step + 1) / float(max(int(config.warmup_steps), 1))
+    if config.lr_schedule == "cosine" and total_steps > 1:
+        progress = min(1.0, max(0.0, step / float(total_steps - 1)))
+        lr *= 0.5 * (1.0 + math.cos(math.pi * progress))
+    elif config.lr_schedule != "constant":
+        raise ValueError(f"unsupported lr_schedule: {config.lr_schedule!r}")
+    return lr
 
 
 def train_bc(
@@ -439,6 +738,16 @@ def train_bc(
     train_idx, val_idx = _split_from_manifest(arrays, manifest)
     obs = arrays_to_obs(arrays)
     obs_init = {key: jnp.asarray(value[:1]) for key, value in obs.items()}
+    feature_order, ctx_order, flat_dim, official_dim, ctx_dim = feature_order_from_arrays(arrays)
+    manifest = {
+        **manifest,
+        "obs_schema_hash": manifest.get("obs_schema_hash") or obs_schema_hash_from_arrays(arrays),
+        "obs_feature_path_order": manifest.get("obs_feature_path_order") or feature_order,
+        "ctx_feature_path_order": manifest.get("ctx_feature_path_order") or ctx_order,
+        "flat_input_dim": int(manifest.get("flat_input_dim") or flat_dim),
+        "official_obs_dim": int(manifest.get("official_obs_dim") or official_dim),
+        "ctx_obs_dim": int(manifest.get("ctx_obs_dim") or ctx_dim),
+    }
     model = MortalJaxPolicy20M(
         PolicyConfig(
             env_id=config.env_id,
@@ -446,18 +755,51 @@ def train_bc(
             num_layers=config.num_layers,
             embedding_dim=config.embedding_dim,
             dtype=config.dtype,
+            context_feature_path_order=tuple(manifest.get("ctx_feature_path_order") or ()),
         )
     )
     params = model.init(jax.random.PRNGKey(config.seed), obs_init, train=False)["params"]
+    params, init_report = _init_from_checkpoint(
+        config=config,
+        model=model,
+        init_params=params,
+        obs_init=obs_init,
+        dataset_manifest=manifest,
+    )
     random_baseline_params = model.init(jax.random.PRNGKey(config.seed + 10001), obs_init, train=False)["params"]
     eval_idx = val_idx if val_idx.size else train_idx
     random_baseline = _metrics_for_arrays(model, random_baseline_params, arrays, eval_idx)
     action_dim = int(arrays["legal_mask"].shape[-1])
     call_action_mask = jnp.asarray(_call_action_mask(config.env_id, action_dim))
     pass_action_mask = jnp.asarray(_pass_action_mask(config.env_id, action_dim))
+    riichi_action_mask = jnp.asarray(_riichi_action_mask(config.env_id, action_dim))
+    kan_action_mask = jnp.asarray(_kan_action_mask(config.env_id, action_dim))
+    family_action_masks = jnp.asarray(_family_action_masks(config.env_id, action_dim))
+    non_riichi_action_mask = ~riichi_action_mask
+    non_kan_action_mask = ~kan_action_mask
+    anchor_model = None
+    anchor_params = None
+    anchor_uses_context_obs = True
+    if config.kl_anchor_checkpoint and (config.kl_loss_weight > 0 or config.kl_loss_final_weight > 0):
+        try:
+            anchor_model, anchor_params, _anchor_config = load_checkpoint(
+                config.kl_anchor_checkpoint,
+                obs_init,
+                env_id=config.env_id,
+            )
+            anchor_uses_context_obs = bool(anchor_model.config.context_feature_path_order)
+        except Exception:
+            anchor_model, anchor_params, _anchor_config = load_checkpoint(
+                config.kl_anchor_checkpoint,
+                _without_context_obs(obs_init),
+                env_id=config.env_id,
+            )
+            anchor_uses_context_obs = bool(anchor_model.config.context_feature_path_order)
+    opt_state = _init_adamw_state(params) if config.optimizer == "adamw" else {}
+    total_steps_estimate = max(1, int(config.epochs) * int(math.ceil(max(train_idx.size, 1) / max(int(config.batch_size), 1))))
 
     @jax.jit
-    def train_step(params, batch):
+    def train_step(params, opt_state, batch, learning_rate, kl_weight):
         obs_batch = {key.removeprefix("obs__"): value for key, value in batch.items() if key.startswith("obs__")}
 
         def loss_fn(p):
@@ -465,35 +807,87 @@ def train_bc(
             ce = legal_masked_ce(logits, batch["legal_mask"], batch["action_id"].astype(jnp.int32))
             ent = policy_entropy(logits, batch["legal_mask"])
             loss = jnp.mean(ce) - config.entropy_coef * jnp.mean(ent)
-            if config.call_binary_loss_weight > 0:
+            metrics = {
+                "loss_ce": jnp.mean(ce),
+                "policy_entropy": jnp.mean(ent),
+                "kl_anchor_loss": jnp.asarray(0.0, dtype=jnp.float32),
+                "family_loss": jnp.asarray(0.0, dtype=jnp.float32),
+                "call_binary_loss": jnp.asarray(0.0, dtype=jnp.float32),
+                "riichi_binary_loss": jnp.asarray(0.0, dtype=jnp.float32),
+                "kan_binary_loss": jnp.asarray(0.0, dtype=jnp.float32),
+            }
+            if anchor_model is not None:
+                anchor_obs = obs_batch if anchor_uses_context_obs else _without_context_obs(obs_batch)
+                anchor_logits, _anchor_value = anchor_model.apply({"params": anchor_params}, anchor_obs, train=False)
+                legal = batch["legal_mask"].astype(jnp.bool_)
+                anchor_logp = jax.nn.log_softmax(mask_logits(anchor_logits, legal), axis=-1)
+                policy_logp = jax.nn.log_softmax(mask_logits(logits, legal), axis=-1)
+                anchor_prob = jax.lax.stop_gradient(jnp.exp(anchor_logp))
+                anchor_ce = -jnp.sum(jnp.where(legal, anchor_prob * policy_logp, 0.0), axis=-1)
+                anchor_entropy = -jnp.sum(jnp.where(legal, anchor_prob * anchor_logp, 0.0), axis=-1)
+                kl_anchor = jnp.mean(anchor_ce - anchor_entropy)
+                loss = loss + kl_weight * kl_anchor
+                metrics["kl_anchor_loss"] = kl_anchor
+            if config.family_loss_weight > 0:
+                legal = batch["legal_mask"].astype(jnp.bool_)
+                family_logits = jax.vmap(
+                    lambda mask: jax.nn.logsumexp(jnp.where(legal & mask[None, :], logits, -1.0e30), axis=-1)
+                )(family_action_masks).T
+                family_labels = batch["selected_action_family"].astype(jnp.int32)
+                family_logp = jax.nn.log_softmax(family_logits, axis=-1)
+                family_ce = -jnp.take_along_axis(family_logp, family_labels[:, None], axis=-1).squeeze(-1)
+                valid_family = (family_labels >= 0) & (family_labels < family_logits.shape[-1])
+                denom = jnp.maximum(jnp.sum(valid_family.astype(jnp.float32)), 1.0)
+                family_loss = jnp.sum(jnp.where(valid_family, family_ce, 0.0)) / denom
+                loss = loss + config.family_loss_weight * family_loss
+                metrics["family_loss"] = family_loss
+
+            def binary_loss(pos_mask, neg_mask):
                 legal = batch["legal_mask"].astype(jnp.bool_)
                 action = batch["action_id"].astype(jnp.int32)
-                selected_call = call_action_mask[action]
-                selected_pass = pass_action_mask[action]
-                legal_call = jnp.any(legal & call_action_mask[None, :], axis=-1)
-                legal_pass = jnp.any(legal & pass_action_mask[None, :], axis=-1)
-                binary_mask = legal_call & legal_pass & (selected_call | selected_pass)
-                call_logits = jax.nn.logsumexp(
-                    jnp.where(legal & call_action_mask[None, :], logits, -1.0e30),
-                    axis=-1,
-                )
-                pass_logits = jax.nn.logsumexp(
-                    jnp.where(legal & pass_action_mask[None, :], logits, -1.0e30),
-                    axis=-1,
-                )
-                binary_logits = jnp.stack([pass_logits, call_logits], axis=-1)
-                binary_labels = selected_call.astype(jnp.int32)
+                selected_pos = pos_mask[action]
+                legal_pos = jnp.any(legal & pos_mask[None, :], axis=-1)
+                legal_neg = jnp.any(legal & neg_mask[None, :], axis=-1)
+                binary_mask = legal_pos & legal_neg
+                pos_logits = jax.nn.logsumexp(jnp.where(legal & pos_mask[None, :], logits, -1.0e30), axis=-1)
+                neg_logits = jax.nn.logsumexp(jnp.where(legal & neg_mask[None, :], logits, -1.0e30), axis=-1)
+                binary_logits = jnp.stack([neg_logits, pos_logits], axis=-1)
+                binary_labels = selected_pos.astype(jnp.int32)
                 binary_logp = jax.nn.log_softmax(binary_logits, axis=-1)
                 binary_ce = -jnp.take_along_axis(binary_logp, binary_labels[:, None], axis=-1).squeeze(-1)
                 denom = jnp.maximum(jnp.sum(binary_mask.astype(jnp.float32)), 1.0)
-                loss = loss + config.call_binary_loss_weight * (
-                    jnp.sum(jnp.where(binary_mask, binary_ce, 0.0)) / denom
-                )
-            return loss
+                return jnp.sum(jnp.where(binary_mask, binary_ce, 0.0)) / denom
 
-        loss, grads = jax.value_and_grad(loss_fn)(params)
-        next_params = jax.tree_util.tree_map(lambda p, g: p - config.learning_rate * g, params, grads)
-        return next_params, loss
+            if config.call_binary_loss_weight > 0:
+                call_loss = binary_loss(call_action_mask, pass_action_mask)
+                loss = loss + config.call_binary_loss_weight * call_loss
+                metrics["call_binary_loss"] = call_loss
+            if config.riichi_binary_loss_weight > 0:
+                riichi_loss = binary_loss(riichi_action_mask, non_riichi_action_mask)
+                loss = loss + config.riichi_binary_loss_weight * riichi_loss
+                metrics["riichi_binary_loss"] = riichi_loss
+            if config.kan_binary_loss_weight > 0:
+                kan_loss = binary_loss(kan_action_mask, non_kan_action_mask)
+                loss = loss + config.kan_binary_loss_weight * kan_loss
+                metrics["kan_binary_loss"] = kan_loss
+            return loss, metrics
+
+        (loss, loss_metrics), grads = jax.value_and_grad(loss_fn, has_aux=True)(params)
+        next_params, next_opt_state, opt_metrics = _apply_optimizer(
+            params,
+            grads,
+            opt_state,
+            config=config,
+            learning_rate=learning_rate,
+        )
+        metrics = {
+            "loss": loss,
+            "learning_rate": learning_rate,
+            "kl_weight": kl_weight,
+            **loss_metrics,
+            **opt_metrics,
+        }
+        return next_params, next_opt_state, metrics
 
     rng = np.random.default_rng(config.seed)
     metrics_path = Path(out_dir) / "metrics.jsonl"
@@ -501,7 +895,7 @@ def train_bc(
     metrics_path.write_text("", encoding="utf-8")
     steps = 0
     for epoch in range(config.epochs):
-        shuffled = _event_balanced_epoch_indices(
+        shuffled, sampler_stats = _epoch_indices_and_stats(
             arrays,
             train_idx,
             env_id=config.env_id,
@@ -509,20 +903,47 @@ def train_bc(
             sampler=config.sampler,
         )
         losses = []
+        last_step_metrics: dict[str, Any] = {}
         for start in range(0, shuffled.size, config.batch_size):
             idx = shuffled[start : start + config.batch_size]
             if idx.size == 0:
                 continue
             batch = _slice_batch(arrays, idx)
-            params, loss = train_step(params, batch)
-            losses.append(float(loss))
+            lr = _learning_rate_at_step(config, steps, total_steps_estimate)
+            if config.kl_loss_final_weight > 0 and config.kl_loss_weight > 0 and total_steps_estimate > 1:
+                mix = min(1.0, steps / float(total_steps_estimate - 1))
+                kl_weight = (1.0 - mix) * float(config.kl_loss_weight) + mix * float(config.kl_loss_final_weight)
+            else:
+                kl_weight = float(config.kl_loss_weight)
+            params, opt_state, step_metrics = train_step(
+                params,
+                opt_state,
+                batch,
+                jnp.asarray(lr, dtype=jnp.float32),
+                jnp.asarray(kl_weight, dtype=jnp.float32),
+            )
+            host_step_metrics = {key: float(jax.device_get(value)) for key, value in step_metrics.items()}
+            losses.append(float(host_step_metrics["loss"]))
+            last_step_metrics = host_step_metrics
             steps += 1
         val_metrics = _metrics_for_arrays(model, params, arrays, eval_idx)
-        row = {"epoch": epoch, "step": steps, "train_loss": float(np.mean(losses)) if losses else None, **val_metrics}
+        row = {
+            "epoch": epoch,
+            "step": steps,
+            "train_loss": float(np.mean(losses)) if losses else None,
+            "optimizer": config.optimizer,
+            **sampler_stats,
+            **last_step_metrics,
+            **val_metrics,
+        }
         with metrics_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(row, sort_keys=True) + "\n")
     eval_summary = _metrics_for_arrays(model, params, arrays, eval_idx)
-    train_eval_summary = _metrics_for_arrays(model, params, arrays, train_idx)
+    train_metric_idx = _deterministic_metric_sample(train_idx, max_rows=200_000, seed=int(config.seed) + 99173)
+    train_eval_summary = _metrics_for_arrays(model, params, arrays, train_metric_idx)
+    train_eval_summary["metrics_evaluated_rows"] = int(train_metric_idx.size)
+    train_eval_summary["metrics_source_rows"] = int(train_idx.size)
+    train_eval_summary["metrics_sampled"] = bool(train_metric_idx.size != train_idx.size)
     eval_summary["validation_metrics"] = dict(eval_summary)
     eval_summary["train_metrics"] = train_eval_summary
     for key in [
@@ -547,5 +968,24 @@ def train_bc(
     )
     eval_summary["train_rows"] = int(train_idx.size)
     eval_summary["val_rows"] = int(val_idx.size)
+    eval_summary["optimizer_status"] = {
+        "optimizer": config.optimizer,
+        "weight_decay": config.weight_decay,
+        "grad_clip_norm": config.grad_clip_norm,
+        "warmup_steps": config.warmup_steps,
+        "lr_schedule": config.lr_schedule,
+    }
+    eval_summary["init_report"] = init_report
+    eval_summary["kl_anchor"] = {
+        "checkpoint": config.kl_anchor_checkpoint or None,
+        "enabled": bool(anchor_model is not None),
+        "direction": "KL(stopgrad(anchor) || policy)",
+        "anchor_uses_context_obs": bool(anchor_uses_context_obs) if anchor_model is not None else None,
+    }
+    eval_summary["obs_feature_path_order"] = feature_order
+    eval_summary["ctx_feature_path_order"] = ctx_order
+    eval_summary["flat_input_dim"] = flat_dim
+    eval_summary["official_obs_dim"] = official_dim
+    eval_summary["ctx_obs_dim"] = ctx_dim
     save_checkpoint(out_dir, params=params, config=config, dataset_manifest=manifest, eval_summary=eval_summary)
     return eval_summary
